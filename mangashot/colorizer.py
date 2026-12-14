@@ -43,14 +43,18 @@ class MangaColorizer:
         self.models = {k: os.path.normpath(v) for k, v in raw_models.items()}
         self._object_info: Optional[Dict[str, Any]] = None
         self.cfg = cfg or {
+            "backend": "moss_colorize_v5",
             "megapixels": 0.5,
             "resolution_steps": 16,
-            "steps": 2,
-            "cfg": 1.0,
+            "steps": 50,
+            "cfg": 3.0,
+            "sampler": "er_sde",
+            "scheduler": "normal",
+            "denoise": 1.0,
             "seed": 1234,
             "lora_strength": 1.0,
-            "prompt": "mngclranm",
-            "negative": "",
+            "prompt": "comic, colorful anime page, warm natural skin tones, brown hair, white shirt, natural indoor lighting, clean cel shading, crisp line art",
+            "negative": "worst quality, greyscale, blurry, jpeg artifact",
             "timeout": 3600,
             "postprocess": {
                 "radius": 2,
@@ -59,6 +63,7 @@ class MangaColorizer:
                 "neutral_mask": False,
             },
         }
+        self.backend = str(self.cfg.get("backend", "moss_colorize_v5")).strip().lower()
 
     def check_connection(self) -> bool:
         try:
@@ -137,8 +142,28 @@ class MangaColorizer:
         pages = [p for p in page_bgrs if p is not None]
         if not pages:
             return []
-        if len({tuple(p.shape[:2]) for p in pages}) != 1:
-            raise ValueError("colorize_batch requires all pages to share the same width/height")
+
+        if self.backend in {"moss", "moss_colorize_v5", "moss_colorize"}:
+            return self._colorize_batch_moss(
+                pages,
+                reference_path_or_bgr,
+                prefix=prefix,
+                color_mode=color_mode,
+                fallback_on_offline=fallback_on_offline,
+                page_names=page_names,
+            )
+
+        # If pages have minor scan dimension discrepancies (e.g. 1-10 pixels),
+        # resize them to match the first page's dimensions for the ComfyUI ImageBatch.
+        # Original resolutions are preserved for composite_chroma postprocessing.
+        base_h, base_w = pages[0].shape[:2]
+        pages_to_upload = []
+        for p in pages:
+            ph, pw = p.shape[:2]
+            if (ph, pw) != (base_h, base_w):
+                pages_to_upload.append(cv2.resize(p, (base_w, base_h), interpolation=cv2.INTER_AREA))
+            else:
+                pages_to_upload.append(p)
 
         if not self.check_connection():
             if fallback_on_offline and reference_path_or_bgr is not None:
@@ -153,7 +178,7 @@ class MangaColorizer:
             )
 
         uploaded_pages: List[str] = []
-        for idx, page_bgr in enumerate(pages):
+        for idx, page_bgr in enumerate(pages_to_upload):
             ok, page_buf = cv2.imencode(".png", page_bgr)
             if not ok:
                 raise ValueError(f"Failed to encode page #{idx + 1} to PNG")
@@ -201,6 +226,152 @@ class MangaColorizer:
                 neutral_mask=post_cfg.get("neutral_mask", False),
             ))
         return outputs
+
+    def _colorize_batch_moss(
+        self,
+        pages: Sequence[np.ndarray],
+        reference_path_or_bgr: Union[str, Path, np.ndarray, None],
+        prefix: str = "mangashot",
+        color_mode: str = "composite",
+        fallback_on_offline: bool = False,
+        page_names: Optional[Sequence[str]] = None,
+    ) -> List[np.ndarray]:
+        """Colorize one page at a time with MOSS-Image + moss_colorize_v5.
+
+        The MOSS colorize LoRA is a single-image i2i model. Batching several pages
+        into one graph is not equivalent to the measured ``moss_colorize_v5_mp05``
+        baseline, so this path queues one page per prompt.
+        """
+        if not self.check_connection():
+            if fallback_on_offline and reference_path_or_bgr is not None:
+                print(f"[Notice] ComfyUI server is offline at '{self.base_url}'. Using reference-guided LAB Chroma transfer.")
+                return [
+                    self.colorize_transfer(p, reference_path_or_bgr, color_mode=color_mode)
+                    for p in pages
+                ]
+            raise ComfyColorizeError(
+                f"Cannot connect to ComfyUI at '{self.base_url}'. "
+                "Ensure ComfyUI is running with the MOSS model paths configured."
+            )
+
+        outputs: List[np.ndarray] = []
+        for idx, page_bgr in enumerate(pages):
+            ok, page_buf = cv2.imencode(".png", page_bgr)
+            if not ok:
+                raise ValueError(f"Failed to encode page #{idx + 1} to PNG")
+            data = page_buf.tobytes()
+            stem = page_names[idx] if page_names and idx < len(page_names) else f"{prefix}_{idx + 1:03d}"
+            uploaded = self.upload_image(data, self._stable_upload_name(data, stem, ".png"))
+
+            try:
+                graph = self._build_moss_prompt_graph(uploaded, prefix)
+                client_id = uuid.uuid4().hex
+                resp = requests.post(
+                    f"{self.base_url}/prompt",
+                    json={"prompt": graph, "client_id": client_id},
+                    timeout=60,
+                )
+                resp.raise_for_status()
+                prompt_id = resp.json()["prompt_id"]
+                raw_colors = self._poll_and_download_many(
+                    prompt_id, 1, timeout=self.cfg.get("timeout", 3600), output_node="14"
+                )
+                raw_color_bgr = raw_colors[0]
+            except Exception as e:
+                if fallback_on_offline and reference_path_or_bgr is not None:
+                    print(f"[Warning] MOSS execution failed ({e}). Falling back to reference-guided LAB Chroma transfer.")
+                    outputs.append(
+                        self.colorize_transfer(page_bgr, reference_path_or_bgr, color_mode=color_mode)
+                    )
+                    continue
+                raise ComfyColorizeError(f"MOSS colorization failed: {e}")
+
+            h, w = page_bgr.shape[:2]
+            if raw_color_bgr.shape[:2] != (h, w):
+                raw_color_bgr = cv2.resize(raw_color_bgr, (w, h), interpolation=cv2.INTER_CUBIC)
+            if color_mode == "direct":
+                outputs.append(raw_color_bgr)
+                continue
+
+            post_cfg = self.cfg.get("postprocess", {})
+            outputs.append(composite_chroma(
+                original_bgr=page_bgr,
+                color_bgr=raw_color_bgr,
+                radius=post_cfg.get("radius", 2),
+                sat=post_cfg.get("sat", 1.0),
+                white_threshold=post_cfg.get("white_threshold", 245.0),
+                neutral_mask=post_cfg.get("neutral_mask", False),
+            ))
+        return outputs
+
+    def _build_moss_prompt_graph(self, page_name: str, prefix: str) -> Dict[str, Any]:
+        """Build the measured ``moss_colorize_v5_mp05`` ComfyUI API graph."""
+        res_steps = int(self.cfg.get("resolution_steps", 16))
+        unet_name = self.resolve_model(
+            "UNETLoader", "unet_name",
+            self.models.get("moss_unet", "moss_image_base_int8_convrot.safetensors"),
+        )
+        lora_name = self.resolve_model(
+            "LoraLoaderModelOnly", "lora_name",
+            self.models.get("moss_lora", "moss_colorize_v5.safetensors"),
+        )
+        clip_name = self.resolve_model(
+            "CLIPLoader", "clip_name",
+            self.models.get("moss_clip", "qwen3.5_9b_w4a8_gptq.safetensors"),
+        )
+        vae_name = self.resolve_model(
+            "VAELoader", "vae_name",
+            self.models.get("moss_vae", "flux2-vae_small.safetensors"),
+        )
+        return {
+            "1": {"class_type": "UNETLoader", "inputs": {"unet_name": unet_name, "weight_dtype": "default"}},
+            "2": {"class_type": "LoraLoaderModelOnly", "inputs": {
+                "model": ["1", 0], "lora_name": lora_name,
+                "strength_model": float(self.cfg.get("lora_strength", 1.0)),
+            }},
+            "3": {"class_type": "SkipLayerGuidanceDiTSimple", "inputs": {
+                "model": ["2", 0], "double_layers": "", "single_layers": "22",
+                "start_percent": 0.0, "end_percent": 0.5,
+            }},
+            "4": {"class_type": "CLIPLoader", "inputs": {
+                "clip_name": clip_name, "type": "moss_image", "device": "cpu",
+            }},
+            "5": {"class_type": "VAELoader", "inputs": {"vae_name": vae_name}},
+            "6": {"class_type": "LoadImage", "inputs": {"image": page_name}},
+            "7": {"class_type": "ImageScaleToTotalPixels", "inputs": {
+                "image": ["6", 0], "upscale_method": "lanczos",
+                "megapixels": float(self.cfg.get("megapixels", 0.5)),
+                "resolution_steps": res_steps,
+            }},
+            "8": {"class_type": "TextEncodeMOSSImageEdit", "inputs": {
+                "clip": ["4", 0], "vae": ["5", 0],
+                "prompt": self.cfg.get("prompt", ""),
+                "edit_format": "ai-toolkit",
+                "image_strength": float(self.cfg.get("image_strength", 1.0)),
+                "images.image_0": ["7", 0],
+            }},
+            "9": {"class_type": "CLIPTextEncode", "inputs": {
+                "text": self.cfg.get("negative", ""), "clip": ["4", 0],
+            }},
+            "10": {"class_type": "GetImageSize", "inputs": {"image": ["7", 0]}},
+            "11": {"class_type": "EmptyFlux2LatentImage", "inputs": {
+                "width": ["10", 0], "height": ["10", 1], "batch_size": 1,
+            }},
+            "12": {"class_type": "KSampler", "inputs": {
+                "model": ["3", 0], "positive": ["8", 0], "negative": ["9", 0],
+                "latent_image": ["11", 0],
+                "seed": int(self.cfg.get("seed", 1234)),
+                "steps": int(self.cfg.get("steps", 50)),
+                "cfg": float(self.cfg.get("cfg", 3.0)),
+                "sampler_name": self.cfg.get("sampler", "er_sde"),
+                "scheduler": self.cfg.get("scheduler", "normal"),
+                "denoise": float(self.cfg.get("denoise", 1.0)),
+            }},
+            "13": {"class_type": "VAEDecode", "inputs": {"samples": ["12", 0], "vae": ["5", 0]}},
+            "14": {"class_type": "SaveImage", "inputs": {
+                "images": ["13", 0], "filename_prefix": f"moss_colorize_{prefix}",
+            }},
+        }
 
     def colorize_transfer(
         self,
@@ -350,7 +521,13 @@ class MangaColorizer:
         graph["104"] = {"class_type": "ReferenceLatent", "inputs": {"conditioning": ["87", 0], "latent": ["78", 0]}}
         return graph
 
-    def _poll_and_download_many(self, prompt_id: str, expected_count: int, timeout: int = 3600) -> List[np.ndarray]:
+    def _poll_and_download_many(
+        self,
+        prompt_id: str,
+        expected_count: int,
+        timeout: int = 3600,
+        output_node: str = "94",
+    ) -> List[np.ndarray]:
         start_time = time.time()
         while time.time() - start_time < timeout:
             resp = requests.get(f"{self.base_url}/history/{prompt_id}", timeout=30)
@@ -359,7 +536,7 @@ class MangaColorizer:
                 if prompt_id in history:
                     data = history[prompt_id]
                     outputs = data.get("outputs", {})
-                    images = outputs.get("94", {}).get("images", [])
+                    images = outputs.get(output_node, {}).get("images", [])
 
                     status = data.get("status", {})
                     if status.get("status_str") == "error":

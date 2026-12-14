@@ -4,7 +4,7 @@
 
 **基于大语言模型与扩散模型的全自动日漫汉化、修图与全彩上色集成流水线。**
 
-MangaShot 深度集成了 **MangaTranslate** 与 **MangaColour** 两个核心开源项目的能力，打造出一套工业级、高保真的漫画一键汉化与全彩上色解决方案。它支持色彩与语言自动检测、基于**坐标控制 JSON 协议（Positional JSON Protocol）**的全局连贯翻译、气泡轮廓保护型擦除、ComfyUI FLUX.2 扩散上色与引导滤波轮廓复合，并同时提供**面向人类交互的 TypeScript Web GUI** 与**面向 AI 调用的 `.dsh` Skill** 两种交互形态。
+MangaShot 深度集成了 **MangaTranslate** 与 **MangaColour** 两个核心开源项目的能力，打造出一套工业级、高保真的漫画一键汉化与全彩上色解决方案。它支持色彩与语言自动检测、基于**坐标控制 JSON 协议（Positional JSON Protocol）**的全局连贯翻译、气泡轮廓保护型擦除、ComfyUI **MOSS colorize v5** 扩散上色与引导滤波轮廓复合（FLUX.2 保留为可选对照），并同时提供**面向人类交互的 TypeScript Web GUI** 与**面向 AI 调用的 `.dsh` Skill** 两种交互形态。
 
 ---
 
@@ -38,7 +38,11 @@ MangaShot 全面提供两种不同取向的上色渲染架构（在 GUI、CLI �
 - **人类用户选项**：现代化的 **TypeScript Web GUI**（遵循 Google Material Design 3 Expressive 规范构建），全站统一使用官方 **Material Symbols Rounded** 可变矢量图标。内置双联画 QA 对比滑块、台词与坐标在线校对表、**多章节任务队列卡片（Multi-Folder Batch Queue，支持跨目录一键克隆与独立基准色）**及**原生文件/多图混选自动归类器**，由 Python 后端（`scripts/server.py`）托管于 `http://127.0.0.1:7860`。
 - **AI 智能体选项**：内置专为 `dsh` 打造的 **`.dsh` Skill**（`.dsh/skills/manga-shot/SKILL.md`），工作区根目录预置软连接，AI 可直接调用。
 
-### 6. FLUX.2 上色默认参数（6 GB 显存实测）
+### 6. 上色默认参数（6 GB 显存实测）
+
+**默认后端：MOSS colorize v5（`moss_colorize_v5_mp05`）。** MOSS-Image Base int8 + `moss_colorize_v5.safetensors`，0.5 MP、50 steps、CFG 3.0、`er_sde` / normal、denoise 1.0、seed 1234、LoRA 1.0、block-22 skip 0.0–0.5；6 GB 显存实测约 5–8 分钟/页、峰值约 5.6 GB。把 `comfyui.backend` 设为 `flux2` 可切回旧流程。
+
+#### 可选 FLUX.2 默认参数（对照）
 
 仓库内的默认值是在 RTX 3060 6 GB 上针对 `manga_colorization` LoRA 实测得到的最优组合：
 
@@ -91,7 +95,7 @@ TypeScript GUI 支持：
   ```powershell
   python scripts/colorize_cached.py --pages 006,007 --force
   ```
-  默认 `steps=2`、`cfg=1.0`、`sat=1.3`、`prompt=mngclranm`、三页 batch。
+  可选 FLUX.2 后端：`--backend flux2 --steps 2 --cfg 1.0 --sat 1.3 --prompt mngclranm --batch-size 3`；默认 MOSS v5 为单页/次。
 - 如果只是嵌字需要修正（例如缺符号），**不要重新上色**。高级流水线会保存 `intermediate/<stem>_colorized_text_free.png` 和 `json/<stem>.json`；直接加载无字彩色底图并对缓存气泡重新运行 `MangaTypesetter` 即可。该过程纯 CPU，上色像素完全不变。
 
 ---

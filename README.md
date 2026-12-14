@@ -4,7 +4,7 @@
 
 **One-Click AI Japanese Manga Translation, Inpainting & Colorization Studio.**
 
-MangaShot integrates the capabilities of **MangaTranslate** and **MangaColour** into a unified, industrial-grade manga localization pipeline. It intelligently inspects manga pages, automatically translates dialogue using OpenAI-compatible LLMs with strict **Positional JSON Protocol**, inpaints and removes original speech, and colorizes line art using ComfyUI FLUX.2—all through either an intuitive **TypeScript Web GUI** or an AI-native **`.dsh` Agent Skill**.
+MangaShot integrates the capabilities of **MangaTranslate** and **MangaColour** into a unified, industrial-grade manga localization pipeline. It intelligently inspects manga pages, automatically translates dialogue using OpenAI-compatible LLMs with strict **Positional JSON Protocol**, inpaints and removes original speech, and colorizes line art with ComfyUI **MOSS colorize v5** (FLUX.2 remains an optional comparison backend)—all through either an intuitive **TypeScript Web GUI** or an AI-native **`.dsh` Agent Skill**.
 
 ---
 
@@ -37,7 +37,11 @@ MangaShot provides two colorization modes configurable via `--color-mode`:
 - **Human Interface**: Modern, responsive **TypeScript Web GUI** (built with React + Vite + TypeScript) served by a zero-dependency Python backend at `http://127.0.0.1:7860`.
 - **AI Agent Skill**: Ready-to-use **`.dsh` Skill** (`.dsh/skills/manga-shot/SKILL.md`) with automated junction linking at workspace root for autonomous execution.
 
-### 6. Tuned FLUX.2 Defaults (6 GB VRAM)
+### 6. Colorization Defaults (6 GB VRAM)
+
+**Default: MOSS colorize v5 (`moss_colorize_v5_mp05`).** MOSS-Image Base int8 + `moss_colorize_v5.safetensors`, 0.5 MP, 50 steps, CFG 3.0, `er_sde` / `normal`, denoise 1.0, seed 1234, LoRA 1.0, block-22 skip 0.0-0.5. Measured ~5-8 min/page and ~5.6 GB peak on the 6 GB RTX 3060. Set `"comfyui": {"backend": "flux2"}` to use the old path.
+
+#### Optional FLUX.2 defaults (comparison)
 The checked-in defaults are the measured optimum for the bundled `manga_colorization` LoRA on a 6 GB RTX 3060:
 
 | Setting | Default | Rationale |
@@ -85,7 +89,7 @@ The TypeScript GUI supports:
   ```powershell
   python scripts/colorize_cached.py --pages 006,007 --force
   ```
-  Defaults: `steps=2`, `cfg=1.0`, `sat=1.3`, `prompt=mngclranm`, batch 3.
+  For the optional FLUX.2 backend: `--backend flux2 --steps 2 --cfg 1.0 --sat 1.3 --prompt mngclranm --batch-size 3`.
 - When only typesetting needs a fix (for example, a missing symbol), do **not** re-colorize. The advanced pipeline saves `intermediate/<stem>_colorized_text_free.png` and `json/<stem>.json`; reload the colorized text-free background and re-run `MangaTypesetter` on the cached bubbles. This is CPU-only and leaves the colorization pixel-identical.
 
 ---

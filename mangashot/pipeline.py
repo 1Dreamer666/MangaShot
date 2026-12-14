@@ -34,7 +34,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
     "api": {
         "base_url": "http://127.0.0.1:8045/v1",
-        "api_key": "sk-42c3360b3d73446ab1c87b7ce35f9b99",
+        "api_key": "YOUR_API_KEY",
         "model": "gemini-3.8-flash-tiered",
         "temperature": 0.2,
         "timeout": 60,
@@ -42,7 +42,14 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
     "comfyui": {
         "base_url": "http://127.0.0.1:8000",
+        # MOSS colorize v5 is the current primary route.  FLUX.2 is kept as a
+        # comparison/fallback backend (`"backend": "flux2"`).
+        "backend": "moss_colorize_v5",
         "models": {
+            "moss_unet": "moss_image_base_int8_convrot.safetensors",
+            "moss_clip": "qwen3.5_9b_w4a8_gptq.safetensors",
+            "moss_vae": "flux2-vae_small.safetensors",
+            "moss_lora": "moss_colorize_v5.safetensors",
             "unet": "FLUX.2/flux-2-klein-base-9b-Q3_K_M.gguf",
             "clip": "Qwen/qwen_3_8b_fp4mixed.safetensors",
             "vae": "FLUX.2/flux2-vae.safetensors",
@@ -50,17 +57,17 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         },
         "megapixels": 0.5,
         "resolution_steps": 16,
-        # 2-step FLUX.2 Klein + the manga-colorization LoRA is the chosen
-        # default: 1 step was faster/warmer but too pale for this project,
-        # while 3-5 steps washed out further and cost 45-140% more time.
-        "steps": 2,
-        # Guidance-free (cfg=1.0) halves U-Net sampling passes, avoids negative prompt
-        # overhead, and eliminates cyan/magenta fringing in high-key highlights.
-        "cfg": 1.0,
+        # Measured moss_colorize_v5_mp05 defaults on a 6 GB RTX 3060.
+        "steps": 50,
+        "cfg": 3.0,
+        "sampler": "er_sde",
+        "scheduler": "normal",
+        "denoise": 1.0,
+        "image_strength": 1.0,
         "seed": 1234,
         "lora_strength": 1.0,
-        "prompt": "mngclranm",
-        "negative": "",
+        "prompt": "comic, colorful anime page, warm natural skin tones, brown hair, white shirt, natural indoor lighting, clean cel shading, crisp line art",
+        "negative": "worst quality, greyscale, blurry, jpeg artifact",
         "timeout": 3600,
         "postprocess": {
             "radius": 2,
@@ -544,6 +551,185 @@ class MangaShotPipeline:
               f"Summary saved to {out_p / 'summary.json'}")
         return summary
 
+    def _process_advanced_batches(
+        self,
+        pages_to_process: List[Path],
+        out_p: Path,
+        reference: Optional[Union[str, Path]],
+        page_item_map: Dict[str, List[Dict[str, Any]]],
+        qa_dir: Optional[Path],
+        json_dir: Optional[Path],
+        color_mode: str,
+        t_batch_start: float,
+    ) -> List[Dict[str, Any]]:
+        """Batched Advanced Pipeline: inpaint B&W bases, colorize with batch_size N, typeset."""
+        batch_size = int(self.cfg["pipeline"].get("color_batch_size", 3))
+        batch_size = max(1, batch_size)
+        intermediate_dir = out_p / "intermediate"
+        if self.cfg["pipeline"].get("save_intermediate", True):
+            intermediate_dir.mkdir(parents=True, exist_ok=True)
+
+        ref_file = reference or self.cfg["pipeline"].get("reference")
+
+        print(f"\n[Advanced Batch] Preparing text-free B&W bases for {len(pages_to_process)} pages...")
+        prepared = []
+        for idx, page in enumerate(pages_to_process, 1):
+            img = imread_unicode(page)
+            if img is None:
+                print(f"  [{idx}/{len(pages_to_process)}] Cannot read image: {page}")
+                continue
+            h, w = img.shape[:2]
+            verified_items = page_item_map.get(page.name, [])
+
+            cached_bw = intermediate_dir / f"{page.stem}_text_free_bw.png"
+            if cached_bw.is_file():
+                inpainted_bw = imread_unicode(cached_bw)
+                if inpainted_bw is None or inpainted_bw.shape[:2] != (h, w):
+                    inpainted_bw = None
+
+            if not cached_bw.is_file() or inpainted_bw is None:
+                if verified_items:
+                    inpaint_boxes = [it["padded_box"] for it in verified_items]
+                    inpainted_bw = self.inpainter.inpaint_bubbles(img, inpaint_boxes)
+                else:
+                    inpainted_bw = img.copy()
+                if self.cfg["pipeline"].get("save_intermediate", True):
+                    imwrite_unicode(cached_bw, inpainted_bw)
+
+            prepared.append({
+                "page": page,
+                "original": img,
+                "inpainted_bw": inpainted_bw,
+                "items": verified_items,
+                "h": h,
+                "w": w,
+            })
+
+        if not prepared:
+            return []
+
+        # Group pages by aspect ratio so double-page spreads are processed separately
+        groups: Dict[int, List[Dict[str, Any]]] = {}
+        for item in prepared:
+            ar = item["h"] / max(1, item["w"])
+            # Distinguish single portrait (~1.45) vs double-spread (~0.7)
+            ar_bucket = int(round(ar * 4))
+            groups.setdefault(ar_bucket, []).append(item)
+
+        total_batches = sum((len(items) + batch_size - 1) // batch_size for items in groups.values())
+        batch_no = 0
+        summary: List[Dict[str, Any]] = []
+
+        for bucket, items in groups.items():
+            for start in range(0, len(items), batch_size):
+                batch = items[start:start + batch_size]
+                batch_no += 1
+                stems = " + ".join(it["page"].stem for it in batch)
+                dims = f"{batch[0]['w']}x{batch[0]['h']}"
+                print(f"\n[Advanced Batch {batch_no}/{total_batches}] {stems} ({dims}, batch={len(batch)})")
+                t_color_start = time.time()
+                try:
+                    colored = self.colorizer.colorize_batch(
+                        [it["inpainted_bw"] for it in batch],
+                        reference_path_or_bgr=ref_file,
+                        prefix=f"mangashot_{int(time.time())}_{batch_no:03d}",
+                        color_mode=color_mode,
+                        page_names=[it["page"].stem for it in batch],
+                    )
+                except Exception as e:
+                    elapsed = time.time() - t_color_start
+                    print(f"[Advanced Batch {batch_no}/{total_batches}] FAILED after {elapsed:.1f}s: {e}")
+                    for it in batch:
+                        summary.append({"page": it["page"].name, "status": f"error: {e}"})
+                    continue
+
+                elapsed = time.time() - t_color_start
+                per_page = elapsed / max(1, len(batch))
+                print(f"[Advanced Batch {batch_no}/{total_batches}] colorized in {elapsed / 60:.1f} min ({per_page:.1f}s/page)")
+
+                # Typeset and save outputs
+                for it, colorized_text_free in zip(batch, colored):
+                    page = it["page"]
+                    original = it["original"]
+                    inpainted_bw = it["inpainted_bw"]
+                    verified_items = it["items"]
+                    out_file = out_p / f"{page.stem}.png"
+
+                    if self.cfg["pipeline"].get("save_intermediate", True):
+                        imwrite_unicode(intermediate_dir / f"{page.stem}_colorized_text_free.png", colorized_text_free)
+
+                    # Typeset
+                    final_img = colorized_text_free.copy()
+                    for b_it in verified_items:
+                        final_img = self.typesetter.typeset_bubble(
+                            final_img,
+                            box=b_it["box"],
+                            text=b_it.get("translation", b_it.get("original", "")),
+                            orientation=self.cfg["typesetter"].get("vertical", "auto"),
+                        )
+                    imwrite_unicode(out_file, final_img)
+
+                    # Meta JSON
+                    if json_dir:
+                        json_file = json_dir / f"{page.stem}.json"
+                        json_file.parent.mkdir(parents=True, exist_ok=True)
+                        try:
+                            is_bw, chroma_score = ContentInspector.is_grayscale_manga(original)
+                        except Exception:
+                            is_bw, chroma_score = True, 0.0
+                        meta = {
+                            "page": page.name,
+                            "action": "advanced",
+                            "is_bw": is_bw,
+                            "chroma_score": chroma_score,
+                            "detected_lang": "ja",
+                            "width": it["w"],
+                            "height": it["h"],
+                            "bubbles": verified_items,
+                            "seconds": round(per_page, 2),
+                            "batch_seconds": round(elapsed, 2),
+                            "output": str(out_file),
+                        }
+                        json_file.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+                    # QA Comparison
+                    if qa_dir:
+                        qa_file = qa_dir / f"{page.stem}_compare.jpg"
+                        qa_file.parent.mkdir(parents=True, exist_ok=True)
+                        target_h = 1200
+                        def _thumb(im: np.ndarray) -> np.ndarray:
+                            sc = target_h / float(im.shape[0])
+                            return cv2.resize(im, (max(1, int(im.shape[1] * sc)), target_h),
+                                              interpolation=cv2.INTER_AREA)
+                        sep = np.full((target_h, 10, 3), 255, dtype=np.uint8)
+                        panels = [_thumb(original), sep, _thumb(inpainted_bw), sep, _thumb(colorized_text_free), sep, _thumb(final_img)]
+                        row = np.hstack(panels)
+                        imwrite_unicode(qa_file, row, [cv2.IMWRITE_JPEG_QUALITY, 90])
+
+                    summary.append({
+                        "page": page.name,
+                        "action": "advanced",
+                        "bubbles": len(verified_items),
+                        "seconds": round(per_page, 2),
+                        "batch_seconds": round(elapsed, 2),
+                        "output": str(out_file),
+                        "status": "success",
+                    })
+
+        total_time = time.time() - t_batch_start
+        (out_p / "summary.json").write_text(
+            json.dumps({
+                "total_pages": len(prepared),
+                "elapsed_seconds": round(total_time, 1),
+                "color_batch_size": batch_size,
+                "pages": summary,
+            }, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        print(f"\nAdvanced processing finished in {total_time / 60:.1f} minutes! "
+              f"Summary saved to {out_p / 'summary.json'}")
+        return summary
+
     def process_batch(
         self,
         input_dir: Union[str, Path],
@@ -695,6 +881,18 @@ class MangaShotPipeline:
 
         # Process each page
         summary = []
+        if target_mode in ("auto", "advanced", "both"):
+            return self._process_advanced_batches(
+                pages_to_process=pages_to_process,
+                out_p=out_p,
+                reference=reference,
+                page_item_map=page_item_map,
+                qa_dir=qa_dir,
+                json_dir=json_dir,
+                color_mode=color_mode,
+                t_batch_start=t_batch_start,
+            )
+
         for idx, page in enumerate(pages_to_process, 1):
             out_file = out_p / f"{page.stem}.png"
             qa_file = qa_dir / f"{page.stem}_compare.jpg" if qa_dir else None

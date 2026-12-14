@@ -5,16 +5,15 @@ This is the "cheap re-color" path: when an earlier advanced run already
 produced ``<page>_text_free_bw.png`` (text erased) and a translation JSON, we
 can skip detection/OCR/inpaint/translation and only redo the GPU-heavy part:
 
-    1. FLUX.2 colorization on the text-free B&W base (batch 2 pages).
+    1. MOSS colorize v5 on the text-free B&W base (one page per prompt).
     2. AB-channel backfill: keep the base's L channel, take A/B from the model
        (``composite_chroma``), so line art stays crisp at full resolution.
     3. Re-typeset the cached Chinese translations on top.
 
-Defaults are the tuned optimum for this LoRA on 6 GB VRAM:
-``steps=2``, ``cfg=1.0`` (guidance-free, cuts U-Net forward passes in half),
-``megapixels=0.5``, batch 3 pages, trigger prompt ``mngclranm``, and
-``sat=1.3`` for the AB backfill.  1 step was rejected as too pale;
-3-5 steps only washed the colors out further.
+Defaults are the measured ``moss_colorize_v5_mp05`` optimum for 6 GB VRAM:
+``steps=50``, ``cfg=3.0``, ``er_sde`` / ``normal``, ``denoise=1.0``,
+``megapixels=0.5``, LoRA 1.0, and ``sat=1.3`` for the AB backfill.
+Use ``--backend flux2`` to run the faster FLUX.2 comparison instead.
 
 Example:
     python scripts/colorize_cached.py --pages 003,005
@@ -62,20 +61,29 @@ def stem_for(page_no: int) -> str:
 
 
 def build_colorizer(steps: int, cfg: float, megapixels: float, timeout: int, sat: float,
-                    prompt: str, negative: str) -> MangaColorizer:
+                    prompt: str, negative: str, backend: str = "moss_colorize_v5") -> MangaColorizer:
     return MangaColorizer(
         comfyui_url="http://127.0.0.1:8000",
         models={
+            "moss_unet": "moss_image_base_int8_convrot.safetensors",
+            "moss_clip": "qwen3.5_9b_w4a8_gptq.safetensors",
+            "moss_vae": "flux2-vae_small.safetensors",
+            "moss_lora": "moss_colorize_v5.safetensors",
             "unet": "FLUX.2/flux-2-klein-base-9b-Q3_K_M.gguf",
             "clip": "Qwen/qwen_3_8b_fp4mixed.safetensors",
             "vae": "FLUX.2/flux2-vae.safetensors",
             "lora": "FLUX.2/manga_colorization.safetensors",
         },
         cfg={
+            "backend": backend,
             "megapixels": megapixels,
             "resolution_steps": 16,
             "steps": steps,
             "cfg": cfg,
+            "sampler": "er_sde",
+            "scheduler": "normal",
+            "denoise": 1.0,
+            "image_strength": 1.0,
             "seed": 1234,
             "lora_strength": 1.0,
             "prompt": prompt,
@@ -100,17 +108,21 @@ def main() -> int:
                         help="Directory containing cached <stem>.json translations")
     parser.add_argument("--output-dir", default=str(REPO / "outputs" / "少女与战车" / "第 01 话"),
                         help="Directory for final typeset PNGs")
-    parser.add_argument("--reference", default=str(DEFAULT_REFERENCE))
-    parser.add_argument("--steps", type=int, default=2)
-    parser.add_argument("--cfg", type=float, default=1.0,
-                        help="CFG guidance scale (1.0 for fast guidance-free distilled Klein)")
+    parser.add_argument("--backend", default="moss_colorize_v5",
+                        choices=["moss_colorize_v5", "flux2"],
+                        help="Colorization backend; MOSS v5 is the primary route")
+    parser.add_argument("--reference", default=None,
+                        help="Optional color reference (only used by the FLUX.2 backend)")
+    parser.add_argument("--steps", type=int, default=50)
+    parser.add_argument("--cfg", type=float, default=3.0,
+                        help="CFG guidance scale (50/3 for moss_colorize_v5_mp05)")
     parser.add_argument("--megapixels", type=float, default=0.5)
-    parser.add_argument("--batch-size", type=int, default=3)
+    parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--sat", type=float, default=1.3,
                         help="AB chroma multiplier; 1.3 compensates for pale skin after AB backfill")
-    parser.add_argument("--prompt", default="mngclranm",
-                        help="Positive prompt; mngclranm is the LoRA trigger word")
-    parser.add_argument("--negative", default="",
+    parser.add_argument("--prompt", default="comic, colorful anime page, warm natural skin tones, brown hair, white shirt, natural indoor lighting, clean cel shading, crisp line art",
+                        help="Positive prompt; MOSS v5 works best with a clean manga-color prompt")
+    parser.add_argument("--negative", default="worst quality, greyscale, blurry, jpeg artifact",
                         help="Negative prompt")
     parser.add_argument("--timeout", type=int, default=1800)
     parser.add_argument("--no-typeset", action="store_true", help="Only colorize, skip cached text")
@@ -120,18 +132,21 @@ def main() -> int:
     output_dir = Path(args.output_dir)
     intermediate_dir = Path(args.intermediate)
     json_dir = Path(args.json_dir)
-    reference = Path(args.reference)
+    reference = Path(args.reference) if args.reference else None
     output_dir.mkdir(parents=True, exist_ok=True)
     out_intermediate = output_dir / "intermediate"
     qa_dir = output_dir / "qa"
     out_intermediate.mkdir(parents=True, exist_ok=True)
     qa_dir.mkdir(parents=True, exist_ok=True)
 
-    if not reference.is_file():
-        raise FileNotFoundError(f"Reference image not found: {reference}")
+    if args.backend == "flux2":
+        if reference is None or not reference.is_file():
+            raise FileNotFoundError(
+                "--reference is required for the FLUX.2 backend (moss_colorize_v5 does not need one)"
+            )
 
     colorizer = build_colorizer(args.steps, args.cfg, args.megapixels, args.timeout,
-                                args.sat, args.prompt, args.negative)
+                                args.sat, args.prompt, args.negative, args.backend)
     typesetter = MangaTypesetter(
         font_path="C:/Windows/Fonts/msyh.ttc",
         fallback_font="C:/Windows/Fonts/simhei.ttf",

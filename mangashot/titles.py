@@ -25,7 +25,7 @@ def sanitize_folder_name(name: str) -> str:
 def infer_main_title(
     paths: List[Union[str, Path]],
     base_url: str = "http://127.0.0.1:8045/v1",
-    api_key: str = "sk-42c3360b3d73446ab1c87b7ce35f9b99",
+    api_key: str = "YOUR_API_KEY",
     primary_model: str = "gemini-3.8-flash-tiered",
     fallback_model: str = "claude-sonnet-4-6",
     timeout: int = 15,
